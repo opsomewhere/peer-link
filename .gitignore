@@ -1,0 +1,45 @@
+gitignore
+# --- IDE / Android Studio ---
+.idea/
+*.iml
+.gradle/
+local.properties
+.navigation/
+captures/
+.externalNativeBuild/
+.cxx/
+*.stacktrace
+
+# --- Build Artifacts ---
+build/
+*/build/
+output.json
+
+# --- Kotlin / Java ---
+*.class
+*.kt.tips
+*.kt.dec
+
+# --- OS Specific ---
+.DS_Store
+Thumbs.db
+
+# --- Sensitive Info (Crucial for Privacy) ---
+# If you eventually add Google Services or Signing Keys:
+google-services.json
+*.jks
+*.keystore
+*.pk8
+*.pem
+
+# --- Local Project Configuration ---
+# This ensures that your specific local UI layout doesn't override others
+.idea/workspace.xml
+.idea/tasks.xml
+.idea/assetWizardSettings.xml
+.idea/modules.xml
+.idea/shelf/
+
+# --- Room Persistence Library ---
+# Exclude Room schema exports (unless you want to track database versions)
+schemas/
