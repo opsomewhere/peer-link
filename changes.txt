@@ -1,0 +1,11 @@
+The following change was made to fix the peer discovery issue:
+
+File Changed: app/src/main/java/com/op/offlinechat/ble/BleManager.kt
+
+Change Description:
+In the `gattServerCallback`, within the `onDescriptorWriteRequest` method, a call to `onPeerConnected()` was added.
+
+Reasoning:
+Previously, the `onPeerConnected()` function was only called when the device acted as a central (client) and connected to a peripheral (server). It was not called when the device acted as a peripheral and was connected to by a central. This created an asymmetry where one device would recognize the peer connection, but the other would not.
+
+By adding `onPeerConnected()` in the server-side callback, we ensure that the peer connection is acknowledged regardless of which device initiates it. This makes the peer discovery process symmetrical and robust, resolving the issue where one device could not see the other in the peers list.

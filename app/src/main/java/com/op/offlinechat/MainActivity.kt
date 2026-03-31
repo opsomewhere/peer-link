@@ -40,21 +40,29 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.op.offlinechat.domain.MeshMessage
+import com.op.offlinechat.domain.Peer
 import com.op.offlinechat.ui.MeshViewModel
+import com.op.offlinechat.ui.GroupViewModel
+import com.op.offlinechat.ui.GroupsScreen
+import com.op.offlinechat.ui.CreateGroupScreen
+import com.op.offlinechat.ui.GroupChatScreen
 import java.text.SimpleDateFormat
 import java.util.Locale
 
 // --- 🎨 GLOBAL DESIGN SYSTEM ---
 val PrimaryBlue = Color(0xFF2196F3)
+val ChatPurple = Color(0xFF7B61FF) 
 val LightGrey = Color(0xFFF5F5F5)
 val DividerGrey = Color(0xFFE0E0E0)
 val TextPrimary = Color(0xFF000000)
 val TextSecondary = Color(0xFF757575)
+val OnlineGreen = Color(0xFF4CAF50)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,8 +159,6 @@ fun PermissionScreen(onGranted: () -> Unit, requiredPermissions: List<String>) {
         permissionsStatus = result
         if (result.values.all { it }) onGranted()
     }
-
-    val allGranted = permissionsStatus.values.all { it }
 
     Column(
         modifier = Modifier.fillMaxSize().background(Color.White).padding(24.dp),
@@ -252,22 +258,31 @@ fun ProfileTextField(label: String, value: String, enabled: Boolean = true, onVa
 
 // --- 🧩 SCREEN 3: MAIN APP SCAFFOLD ---
 @Composable
-fun MainAppScaffold(viewModel: MeshViewModel, onEditProfile: () -> Unit) {
-    var selectedTab by remember { mutableIntStateOf(0) }
+fun MainAppScaffold(
+    viewModel: MeshViewModel, 
+    groupViewModel: GroupViewModel = viewModel(),
+    onEditProfile: () -> Unit
+) {
+    var selectedTab by remember { mutableIntStateOf(0) } 
     val selectedPeerId by viewModel.selectedPeerId.collectAsState()
-    val showPrivateChat = selectedPeerId != null
+    val selectedGroupId by groupViewModel.selectedGroupId.collectAsState()
+    
+    var showGlobalChat by remember { mutableStateOf(false) }
+    var showCreateGroup by remember { mutableStateOf(false) }
+
+    val isChatOpen = selectedPeerId != null || selectedGroupId != null || showGlobalChat || showCreateGroup
     val isKeyboardVisible = WindowInsets.ime.asPaddingValues().calculateBottomPadding() > 0.dp
 
     Scaffold(
         bottomBar = {
-            if (!showPrivateChat && !isKeyboardVisible) {
+            if (!isChatOpen && !isKeyboardVisible) {
                 Surface(
                     modifier = Modifier.fillMaxWidth().height(64.dp).shadow(elevation = 8.dp),
                     color = Color.White,
                     shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
                 ) {
                     Row(modifier = Modifier.fillMaxSize()) {
-                        BottomTabItem(Icons.AutoMirrored.Filled.Chat, "Global", selectedTab == 0, Modifier.weight(1f)) { selectedTab = 0 }
+                        BottomTabItem(Icons.AutoMirrored.Filled.Chat, "Chats", selectedTab == 0, Modifier.weight(1f)) { selectedTab = 0 }
                         BottomTabItem(Icons.Default.People, "Peers", selectedTab == 1, Modifier.weight(1f)) { selectedTab = 1 }
                         BottomTabItem(Icons.Default.Person, "Profile", selectedTab == 2, Modifier.weight(1f)) { selectedTab = 2 }
                     }
@@ -276,10 +291,20 @@ fun MainAppScaffold(viewModel: MeshViewModel, onEditProfile: () -> Unit) {
         },
         containerColor = Color.White
     ) { padding ->
-        Box(modifier = Modifier.fillMaxSize().padding(if (showPrivateChat || isKeyboardVisible) PaddingValues(0.dp) else padding)) {
+        Box(modifier = Modifier.fillMaxSize().padding(if (isChatOpen || isKeyboardVisible) PaddingValues(0.dp) else padding)) {
             when {
-                showPrivateChat -> PrivateChatScreen(viewModel)
-                selectedTab == 0 -> GlobalChatScreen(viewModel)
+                selectedPeerId != null -> PrivateChatScreen(viewModel)
+                selectedGroupId != null -> GroupChatScreen(groupViewModel, viewModel, onBack = { groupViewModel.selectGroup(null) })
+                showGlobalChat -> GlobalChatScreen(viewModel, onBack = { showGlobalChat = false })
+                showCreateGroup -> CreateGroupScreen(groupViewModel, viewModel, onBack = { showCreateGroup = false }, onCreated = { showCreateGroup = false })
+                selectedTab == 0 -> ChatsScreen(
+                    viewModel, 
+                    groupViewModel, 
+                    onChatClick = { viewModel.selectPeer(it) },
+                    onGroupClick = { groupViewModel.selectGroup(it) },
+                    onGlobalClick = { showGlobalChat = true },
+                    onCreateGroup = { showCreateGroup = true }
+                )
                 selectedTab == 1 -> PeersScreen(viewModel)
                 selectedTab == 2 -> ModernProfileScreen(viewModel, onEdit = onEditProfile)
             }
@@ -303,10 +328,125 @@ fun BottomTabItem(icon: ImageVector, label: String, isSelected: Boolean, modifie
     }
 }
 
-// --- 🧩 SCREEN 4: GLOBAL CHAT ---
+// --- 🧩 SCREEN 4: CHATS SCREEN ---
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun ChatsScreen(
+    viewModel: MeshViewModel,
+    groupViewModel: GroupViewModel,
+    onChatClick: (String) -> Unit,
+    onGroupClick: (String) -> Unit,
+    onGlobalClick: () -> Unit,
+    onCreateGroup: () -> Unit
+) {
+    val chatPartners by viewModel.chatPartners.collectAsState()
+    val groups by groupViewModel.groups.collectAsState()
+    var showMenu by remember { mutableStateOf(false) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Chats", fontWeight = FontWeight.Bold, color = TextPrimary) },
+                actions = {
+                    IconButton(onClick = { }) { Icon(Icons.Default.Search, null, tint = TextPrimary) }
+                    IconButton(onClick = { showMenu = true }) { Icon(Icons.Default.MoreVert, null, tint = TextPrimary) }
+                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                        DropdownMenuItem(text = { Text("Community") }, onClick = { showMenu = false; onGlobalClick() })
+                        DropdownMenuItem(text = { Text("Clear All Chats") }, onClick = { showMenu = false; viewModel.clearAllMessages() })
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
+                modifier = Modifier.shadow(1.dp)
+            )
+        },
+        containerColor = Color.White,
+        floatingActionButton = {
+            FloatingActionButton(onClick = onCreateGroup, containerColor = PrimaryBlue, contentColor = Color.White) {
+                Icon(Icons.Default.Add, null)
+            }
+        }
+    ) { padding ->
+        LazyColumn(modifier = Modifier.padding(padding).fillMaxSize()) {
+            item {
+                ChatItem(
+                    name = "Community",
+                    lastMessage = "Broadcast messages to everyone",
+                    timestamp = "",
+                    icon = Icons.Default.Groups,
+                    isGroup = true,
+                    onClick = onGlobalClick,
+                    onLongClick = {}
+                )
+            }
+
+            items(groups) { group ->
+                ChatItem(
+                    name = group.name,
+                    lastMessage = "Group Chat",
+                    timestamp = "",
+                    icon = Icons.Default.Groups,
+                    isGroup = true,
+                    onClick = { onGroupClick(group.id) },
+                    onLongClick = { /* UI Placeholder for Group Long Press */ }
+                )
+            }
+
+            items(chatPartners) { (peer, lastMsg) ->
+                ChatItem(
+                    name = peer.name,
+                    lastMessage = lastMsg.content,
+                    timestamp = SimpleDateFormat("HH:mm", Locale.getDefault()).format(lastMsg.timestamp),
+                    icon = Icons.Default.Person,
+                    isGroup = false,
+                    onClick = { onChatClick(peer.id) },
+                    onLongClick = { /* UI Placeholder for Chat Long Press */ }
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun ChatItem(name: String, lastMessage: String, timestamp: String, icon: ImageVector, isGroup: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
+    var showMenu by remember { mutableStateOf(false) }
+    
+    Column(modifier = Modifier.combinedClickable(onClick = onClick, onLongClick = { showMenu = true })) {
+        Row(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(modifier = Modifier.size(56.dp).clip(CircleShape).background(LightGrey), contentAlignment = Alignment.Center) {
+                if (isGroup) {
+                    Icon(icon, null, tint = PrimaryBlue, modifier = Modifier.size(28.dp))
+                } else {
+                    Text(name.take(1).uppercase(), fontWeight = FontWeight.Bold, fontSize = 20.sp, color = PrimaryBlue)
+                }
+            }
+            Spacer(modifier = Modifier.width(16.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(name, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextPrimary)
+                    Text(timestamp, fontSize = 12.sp, color = TextSecondary)
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(lastMessage, fontSize = 14.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    // Optional Unread Badge Placeholder
+                    // Box(Modifier.size(8.dp).clip(CircleShape).background(PrimaryBlue))
+                }
+            }
+        }
+        HorizontalDivider(modifier = Modifier.padding(start = 88.dp), color = DividerGrey, thickness = 0.5.dp)
+
+        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+            DropdownMenuItem(text = { Text("Delete Chat") }, onClick = { showMenu = false; onLongClick() })
+            DropdownMenuItem(text = { Text("Clear Chat") }, onClick = { showMenu = false; onLongClick() })
+        }
+    }
+}
+
+// --- 🧩 SCREEN 5: GLOBAL CHAT ---
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun GlobalChatScreen(viewModel: MeshViewModel) {
+fun GlobalChatScreen(viewModel: MeshViewModel, onBack: () -> Unit) {
     val messages by viewModel.messages.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
     var text by remember { mutableStateOf("") }
@@ -316,19 +456,19 @@ fun GlobalChatScreen(viewModel: MeshViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Global Chat", fontWeight = FontWeight.Bold, color = TextPrimary) },
+                title = { Text("Community", fontWeight = FontWeight.Bold, color = TextPrimary) },
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = TextPrimary) } },
                 actions = {
                     IconButton(onClick = { showMenu = true }) { Icon(Icons.Default.MoreVert, null, tint = TextPrimary) }
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                         DropdownMenuItem(text = { Text("Clear Chat") }, onClick = { showMenu = false; viewModel.clearAllMessages() })
-                        DropdownMenuItem(text = { Text("Delete Chat") }, onClick = { showMenu = false; viewModel.clearAllMessages() })
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
                 modifier = Modifier.shadow(1.dp)
             )
         },
-        containerColor = LightGrey
+        containerColor = Color(0xFFF9F9F9)
     ) { padding ->
         Column(modifier = Modifier.padding(padding).fillMaxSize()) {
             MessageList(messages, userProfile?.id ?: "", viewModel, modifier = Modifier.weight(1f), onEdit = { 
@@ -353,10 +493,10 @@ fun GlobalChatScreen(viewModel: MeshViewModel) {
 }
 
 @Composable
-fun MessageList(messages: List<MeshMessage>, myId: String, viewModel: MeshViewModel, modifier: Modifier = Modifier, isPrivate: Boolean = false, onEdit: (MeshMessage) -> Unit = {}) {
+fun MessageList(messages: List<MeshMessage>, myId: String, viewModel: MeshViewModel, modifier: Modifier = Modifier, onEdit: (MeshMessage) -> Unit = {}) {
     val listState = rememberLazyListState()
     LaunchedEffect(messages.size) { if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1) }
-    LazyColumn(state = listState, modifier = modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(state = listState, modifier = modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         items(messages) { msg -> MessageBubble(msg, msg.senderId == myId, viewModel, onEdit = onEdit) }
     }
 }
@@ -369,29 +509,32 @@ fun MessageBubble(message: MeshMessage, isOutgoing: Boolean, viewModel: MeshView
     val clipboardManager = LocalClipboardManager.current
     
     Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start) {
+        if (!isOutgoing) { 
+            Text(message.senderName, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TextSecondary, modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)) 
+        }
         Surface(
-            color = if (isOutgoing) PrimaryBlue else Color.White,
-            shape = RoundedCornerShape(12.dp),
+            color = if (isOutgoing) ChatPurple else Color.White,
+            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = if (isOutgoing) 16.dp else 0.dp, bottomEnd = if (isOutgoing) 0.dp else 16.dp),
             modifier = Modifier.widthIn(max = 280.dp).combinedClickable(
                 onClick = {},
                 onLongClick = { showMenu = true }
-            ).shadow(1.dp, RoundedCornerShape(12.dp))
+            ).shadow(1.dp, RoundedCornerShape(16.dp))
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                if (!isOutgoing) { Text(message.senderName, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = PrimaryBlue) }
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 Text(message.content, color = if (isOutgoing) Color.White else TextPrimary, fontSize = 15.sp)
-                Text(timeFormat.format(message.timestamp), fontSize = 10.sp, color = (if (isOutgoing) Color.White else TextSecondary).copy(alpha = 0.7f), modifier = Modifier.align(Alignment.End))
             }
-            if (isOutgoing) {
-                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                    DropdownMenuItem(text = { Text("Edit Message") }, onClick = { showMenu = false; onEdit(message) })
-                    DropdownMenuItem(text = { Text("Delete Message") }, onClick = { showMenu = false; viewModel.deleteMessage(message.id) })
-                    DropdownMenuItem(text = { Text("Copy Message") }, onClick = { showMenu = false; clipboardManager.setText(AnnotatedString(message.content)) })
-                }
-            } else {
-                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                    DropdownMenuItem(text = { Text("Copy Message") }, onClick = { showMenu = false; clipboardManager.setText(AnnotatedString(message.content)) })
-                }
+        }
+        Text(timeFormat.format(message.timestamp), fontSize = 10.sp, color = TextSecondary, modifier = Modifier.padding(top = 4.dp, start = 4.dp, end = 4.dp))
+
+        if (isOutgoing) {
+            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                DropdownMenuItem(text = { Text("Edit") }, onClick = { showMenu = false; onEdit(message) })
+                DropdownMenuItem(text = { Text("Delete") }, onClick = { showMenu = false; viewModel.deleteMessage(message.id) })
+                DropdownMenuItem(text = { Text("Copy") }, onClick = { showMenu = false; clipboardManager.setText(AnnotatedString(message.content)) })
+            }
+        } else {
+            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                DropdownMenuItem(text = { Text("Copy") }, onClick = { showMenu = false; clipboardManager.setText(AnnotatedString(message.content)) })
             }
         }
     }
@@ -399,23 +542,25 @@ fun MessageBubble(message: MeshMessage, isOutgoing: Boolean, viewModel: MeshView
 
 @Composable
 fun ChatInputBar(text: String, onTextChange: (String) -> Unit, onSend: () -> Unit) {
-    Surface(color = Color.White, modifier = Modifier.fillMaxWidth().imePadding(), shadowElevation = 4.dp) {
-        Row(modifier = Modifier.padding(8.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Spacer(modifier = Modifier.width(8.dp))
-            TextField(
-                value = text, onValueChange = onTextChange, modifier = Modifier.weight(1f), placeholder = { Text("Message") },
-                colors = TextFieldDefaults.colors(focusedContainerColor = LightGrey, unfocusedContainerColor = LightGrey, focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
-                shape = RoundedCornerShape(24.dp)
-            )
-            val isEnabled = text.isNotBlank()
-            IconButton(onClick = onSend, enabled = isEnabled) {
-                Icon(Icons.AutoMirrored.Filled.Send, null, tint = if (isEnabled) PrimaryBlue else DividerGrey)
+    Surface(color = Color.White, modifier = Modifier.fillMaxWidth().imePadding(), shadowElevation = 8.dp) {
+        Row(modifier = Modifier.padding(12.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(modifier = Modifier.weight(1f).clip(RoundedCornerShape(24.dp)).background(LightGrey).padding(horizontal = 16.dp, vertical = 4.dp)) {
+                TextField(
+                    value = text, onValueChange = onTextChange, placeholder = { Text("Type your message", color = Color.Gray) },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent, focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
+                    maxLines = 4
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Box(modifier = Modifier.size(48.dp).clip(CircleShape).background(ChatPurple).clickable(enabled = text.isNotBlank(), onClick = onSend), contentAlignment = Alignment.Center) {
+                Icon(Icons.AutoMirrored.Filled.Send, null, tint = Color.White, modifier = Modifier.size(24.dp))
             }
         }
     }
 }
 
-// --- 🧩 SCREEN 5: PEERS SCREEN ---
+// --- 🧩 SCREEN 6: PEERS SCREEN ---
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PeersScreen(viewModel: MeshViewModel) {
@@ -426,11 +571,9 @@ fun PeersScreen(viewModel: MeshViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Peers", fontWeight = FontWeight.Bold, color = TextPrimary) },
+                title = { Text("Peers Nearby", fontWeight = FontWeight.Bold, color = TextPrimary) },
                 actions = {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 8.dp)) {
-                        Text(if (isMeshEnabled) "Mesh ON" else "Mesh OFF", fontSize = 12.sp, color = if (isMeshEnabled) PrimaryBlue else Color.Gray)
-                        Spacer(Modifier.width(4.dp))
                         Switch(checked = isMeshEnabled, onCheckedChange = { viewModel.toggleMesh(it) }, colors = SwitchDefaults.colors(checkedThumbColor = PrimaryBlue))
                     }
                 },
@@ -449,8 +592,8 @@ fun PeersScreen(viewModel: MeshViewModel) {
                     ListItem(
                         modifier = Modifier.clickable { viewModel.selectPeer(peer.id) },
                         headlineContent = { Text(peer.name, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
-                        supportingContent = { Text("online", color = PrimaryBlue, fontSize = 12.sp) },
-                        leadingContent = { Box(modifier = Modifier.size(48.dp).clip(CircleShape).background(LightGrey), contentAlignment = Alignment.Center) { Text(peer.name.take(1), fontWeight = FontWeight.Bold, fontSize = 20.sp) } },
+                        supportingContent = { Text("Available to chat", color = PrimaryBlue, fontSize = 12.sp) },
+                        leadingContent = { Box(modifier = Modifier.size(48.dp).clip(CircleShape).background(LightGrey), contentAlignment = Alignment.Center) { Text(peer.name.take(1).uppercase(), fontWeight = FontWeight.Bold, fontSize = 20.sp, color = PrimaryBlue) } },
                         colors = ListItemDefaults.colors(containerColor = Color.White)
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = DividerGrey, thickness = 0.5.dp)
@@ -458,7 +601,7 @@ fun PeersScreen(viewModel: MeshViewModel) {
                 if (peers.isEmpty() && !isRefreshing) {
                     item {
                         Box(modifier = Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("No peers nearby. Pull to scan.", color = TextSecondary)
+                            Text("Scanning for peers...", color = TextSecondary)
                         }
                     }
                 }
@@ -467,7 +610,7 @@ fun PeersScreen(viewModel: MeshViewModel) {
     }
 }
 
-// --- 🧩 SCREEN 6: PRIVATE CHAT ---
+// --- 🧩 SCREEN 7: PRIVATE CHAT ---
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PrivateChatScreen(viewModel: MeshViewModel) {
@@ -483,11 +626,11 @@ fun PrivateChatScreen(viewModel: MeshViewModel) {
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(modifier = Modifier.size(36.dp).clip(CircleShape).background(LightGrey), contentAlignment = Alignment.Center) { Text(selectedPeer?.name?.take(1) ?: "?") }
+                        Box(modifier = Modifier.size(40.dp).clip(CircleShape).background(LightGrey), contentAlignment = Alignment.Center) { Text(selectedPeer?.name?.take(1)?.uppercase() ?: "?", color = PrimaryBlue, fontWeight = FontWeight.Bold) }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
                             Text(selectedPeer?.name ?: "User", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                            Text("online", fontSize = 12.sp, color = PrimaryBlue)
+                            Text("Active now", fontSize = 12.sp, color = OnlineGreen)
                         }
                     }
                 },
@@ -496,7 +639,7 @@ fun PrivateChatScreen(viewModel: MeshViewModel) {
                     IconButton(onClick = { showMenu = true }) { Icon(Icons.Default.MoreVert, null, tint = TextPrimary) }
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                         DropdownMenuItem(text = { Text("Clear Chat") }, onClick = { showMenu = false; viewModel.clearAllMessages() })
-                        DropdownMenuItem(text = { Text("Delete Chat") }, onClick = { showMenu = false; viewModel.clearAllMessages() })
+                        DropdownMenuItem(text = { Text("Delete Chat") }, onClick = { showMenu = false; viewModel.selectPeer(null); viewModel.clearAllMessages() })
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
@@ -504,8 +647,8 @@ fun PrivateChatScreen(viewModel: MeshViewModel) {
             )
         }
     ) { padding ->
-        Column(modifier = Modifier.padding(padding).fillMaxSize().background(LightGrey)) {
-            MessageList(messages, userProfile?.id ?: "", viewModel, modifier = Modifier.weight(1f), isPrivate = true, onEdit = {
+        Column(modifier = Modifier.padding(padding).fillMaxSize().background(Color(0xFFF9F9F9))) {
+            MessageList(messages, userProfile?.id ?: "", viewModel, modifier = Modifier.weight(1f), onEdit = {
                 editingMessage = it
                 text = it.content
             })
@@ -526,7 +669,7 @@ fun PrivateChatScreen(viewModel: MeshViewModel) {
     }
 }
 
-// --- 🧩 SCREEN 7: MODERN PROFILE ---
+// --- 🧩 SCREEN 8: MODERN PROFILE ---
 @Composable
 fun ModernProfileScreen(viewModel: MeshViewModel, onEdit: () -> Unit) {
     val userProfile by viewModel.userProfile.collectAsState()
@@ -534,7 +677,7 @@ fun ModernProfileScreen(viewModel: MeshViewModel, onEdit: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize().background(Color.White)) {
         Column(modifier = Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(modifier = Modifier.size(100.dp).clip(CircleShape).background(LightGrey), contentAlignment = Alignment.Center) {
-                Icon(Icons.Default.Person, null, modifier = Modifier.size(50.dp), tint = Color.Gray)
+                Icon(Icons.Default.Person, null, modifier = Modifier.size(50.dp), tint = PrimaryBlue)
             }
             Spacer(modifier = Modifier.height(16.dp))
             Text(userProfile?.name ?: "User", fontWeight = FontWeight.Bold, fontSize = 24.sp, color = TextPrimary)

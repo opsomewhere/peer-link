@@ -8,8 +8,10 @@ import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
 import com.op.offlinechat.domain.MeshMessage
+import kotlinx.coroutines.*
 import java.io.*
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 
 @SuppressLint("MissingPermission")
 class BleManager(private val context: Context, private val onMessageReceived: (MeshMessage) -> Unit) {
@@ -22,9 +24,13 @@ class BleManager(private val context: Context, private val onMessageReceived: (M
     private var gattServer: BluetoothGattServer? = null
     private var meshCharacteristic: BluetoothGattCharacteristic? = null
     
-    private val connectedGattServers = mutableMapOf<String, BluetoothGatt>()
-    private val connectedGattClients = mutableMapOf<String, BluetoothDevice>()
-    private val subscribedClients = mutableSetOf<String>()
+    private val connectedGattServers = ConcurrentHashMap<String, BluetoothGatt>()
+    private val connectedGattClients = ConcurrentHashMap<String, BluetoothDevice>()
+    private val subscribedClients = Collections.synchronizedSet(mutableSetOf<String>())
+    private val pendingConnections = Collections.synchronizedSet(mutableSetOf<String>())
+    
+    private var ioJob = SupervisorJob()
+    private var ioScope = CoroutineScope(Dispatchers.IO + ioJob)
 
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("0000180D-0000-1000-8000-00805f9b34fb")
@@ -36,17 +42,22 @@ class BleManager(private val context: Context, private val onMessageReceived: (M
 
     fun start() {
         if (adapter == null || !adapter.isEnabled) {
-            Log.e(TAG, "Bluetooth is not available or enabled")
+            Log.e(TAG, "Bluetooth not available/enabled")
             return
         }
+        
+        if (ioJob.isCancelled) {
+            ioJob = SupervisorJob()
+            ioScope = CoroutineScope(Dispatchers.IO + ioJob)
+        }
+
         try {
             startGattServer()
             startAdvertising()
             startScanning()
-        } catch (e: SecurityException) {
-            Log.e(TAG, "SecurityException: Missing permissions for BLE operations", e)
+            Log.d(TAG, "BleManager started successfully")
         } catch (e: Exception) {
-            Log.e(TAG, "Exception starting BLE operations", e)
+            Log.e(TAG, "Start error", e)
         }
     }
 
@@ -54,13 +65,21 @@ class BleManager(private val context: Context, private val onMessageReceived: (M
         try {
             scanner?.stopScan(scanCallback)
             advertiser?.stopAdvertising(advertiseCallback)
-            gattServer?.close()
-            connectedGattServers.values.forEach { it.close() }
+            
+            connectedGattServers.values.forEach { it.disconnect(); it.close() }
             connectedGattServers.clear()
+            
+            gattServer?.close()
+            gattServer = null
+            
             connectedGattClients.clear()
             subscribedClients.clear()
+            pendingConnections.clear()
+            
+            ioJob.cancelChildren()
+            Log.d(TAG, "BleManager stopped")
         } catch (e: Exception) {
-            Log.e(TAG, "Error stopping BLE", e)
+            Log.e(TAG, "Stop error", e)
         }
     }
 
@@ -73,11 +92,15 @@ class BleManager(private val context: Context, private val onMessageReceived: (M
             .build()
 
         val data = AdvertiseData.Builder()
-            .setIncludeDeviceName(false)
+            .setIncludeDeviceName(true)
+            .addServiceUuid(ParcelUuid(SERVICE_UUID))
+            .build()
+            
+        val scanResponse = AdvertiseData.Builder()
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
 
-        advertiser?.startAdvertising(settings, data, advertiseCallback)
+        advertiser?.startAdvertising(settings, data, scanResponse, advertiseCallback)
     }
 
     private fun startGattServer() {
@@ -88,7 +111,8 @@ class BleManager(private val context: Context, private val onMessageReceived: (M
             CHARACTERISTIC_UUID,
             BluetoothGattCharacteristic.PROPERTY_WRITE or 
             BluetoothGattCharacteristic.PROPERTY_READ or 
-            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY or
+            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
             BluetoothGattCharacteristic.PERMISSION_WRITE or 
             BluetoothGattCharacteristic.PERMISSION_READ
         )
@@ -102,35 +126,59 @@ class BleManager(private val context: Context, private val onMessageReceived: (M
 
     private fun startScanning() {
         val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
-        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .build()
         scanner?.startScan(listOf(filter), settings, scanCallback)
     }
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
-            if (!connectedGattServers.containsKey(device.address) && !connectedGattClients.containsKey(device.address)) {
-                Log.d(TAG, "Found peer: ${device.address}. Connecting...")
+            val address = device.address
+            
+            if (!connectedGattServers.containsKey(address) && 
+                !connectedGattClients.containsKey(address) && 
+                !pendingConnections.contains(address)) {
+                
+                Log.d(TAG, "New peer discovered: $address. Attempting connection...")
+                pendingConnections.add(address)
                 connectToDevice(device)
             }
         }
     }
 
+    private val advertiseCallback = object : AdvertiseCallback() {
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) { Log.d(TAG, "Mesh advertising active") }
+        override fun onStartFailure(errorCode: Int) { Log.e(TAG, "Advertising failed: $errorCode") }
+    }
+
     private fun connectToDevice(device: BluetoothDevice) {
-        device.connectGatt(context, false, object : BluetoothGattCallback() {
+        val gattCallback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                val address = device.address
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.e(TAG, "GATT error for $address: $status")
+                    pendingConnections.remove(address)
+                    connectedGattServers.remove(address)
+                    gatt.close()
+                    return
+                }
+
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    Log.d(TAG, "Connected to ${device.address}. Requesting MTU...")
+                    Log.d(TAG, "Connected to $address. Requesting MTU...")
                     gatt.requestMtu(MAX_MTU)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    Log.d(TAG, "Disconnected from ${device.address}")
-                    connectedGattServers.remove(device.address)
+                    Log.d(TAG, "Disconnected from $address")
+                    pendingConnections.remove(address)
+                    connectedGattServers.remove(address)
                     gatt.close()
                 }
             }
 
             override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-                Log.d(TAG, "MTU for ${gatt.device.address} is $mtu. Discovering services...")
+                Log.d(TAG, "MTU for ${device.address} changed to $mtu (status: $status)")
                 gatt.discoverServices()
             }
 
@@ -139,103 +187,137 @@ class BleManager(private val context: Context, private val onMessageReceived: (M
                     val service = gatt.getService(SERVICE_UUID)
                     val characteristic = service?.getCharacteristic(CHARACTERISTIC_UUID)
                     if (characteristic != null) {
-                        Log.d(TAG, "Subscribing to notifications on ${device.address}")
                         gatt.setCharacteristicNotification(characteristic, true)
-                        val descriptor = characteristic.getDescriptor(CCCD_UUID)
-                        if (descriptor != null) {
-                            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                            gatt.writeDescriptor(descriptor)
+                        characteristic.getDescriptor(CCCD_UUID)?.let {
+                            it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            gatt.writeDescriptor(it)
                         }
                         connectedGattServers[device.address] = gatt
+                        pendingConnections.remove(device.address)
+                        Log.d(TAG, "Full mesh link established with ${device.address}")
                     }
+                } else {
+                    Log.e(TAG, "Service discovery failed for ${device.address}")
+                    gatt.disconnect()
                 }
             }
 
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-                handleIncomingData(characteristic.value, gatt.device.address)
+                handleIncomingData(characteristic.value)
             }
-        })
+
+            override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+                if (descriptor.uuid == CCCD_UUID && status == BluetoothGatt.GATT_SUCCESS) {
+                    Log.d(TAG, "Notifications enabled for ${device.address}")
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } else {
+            device.connectGatt(context, false, gattCallback)
+        }
     }
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                Log.d(TAG, "Client connected: ${device.address}")
+                Log.d(TAG, "Remote client connected: ${device.address}")
                 connectedGattClients[device.address] = device
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                Log.d(TAG, "Client disconnected: ${device.address}")
+                Log.d(TAG, "Remote client disconnected: ${device.address}")
                 connectedGattClients.remove(device.address)
                 subscribedClients.remove(device.address)
             }
         }
+        
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+             Log.d(TAG, "Remote client MTU updated: $mtu")
+        }
 
-        override fun onCharacteristicWriteRequest(
-            device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
-            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
-        ) {
-            if (characteristic.uuid == CHARACTERISTIC_UUID && value != null) {
-                handleIncomingData(value, device.address)
-                if (responseNeeded) gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+        override fun onCharacteristicWriteRequest(device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?) {
+            if (value != null) {
+                handleIncomingData(value)
+            }
+            if (responseNeeded) {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
             }
         }
 
-        override fun onDescriptorWriteRequest(
-            device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor,
-            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
-        ) {
+        override fun onDescriptorWriteRequest(device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?) {
             if (descriptor.uuid == CCCD_UUID && value != null) {
                 if (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
-                    Log.d(TAG, "Client ${device.address} subscribed to notifications")
                     subscribedClients.add(device.address)
+                    Log.d(TAG, "Client ${device.address} subscribed to notifications")
                 } else if (value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)) {
-                    Log.d(TAG, "Client ${device.address} unsubscribed")
                     subscribedClients.remove(device.address)
+                    Log.d(TAG, "Client ${device.address} unsubscribed")
                 }
                 if (responseNeeded) gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
             }
         }
     }
 
-    private fun handleIncomingData(value: ByteArray, address: String) {
-        try {
-            val ois = ObjectInputStream(ByteArrayInputStream(value))
-            val message = ois.readObject() as MeshMessage
-            onMessageReceived(message)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to deserialize message from $address", e)
+    private fun handleIncomingData(value: ByteArray) {
+        ioScope.launch {
+            try {
+                ObjectInputStream(ByteArrayInputStream(value)).use { ois ->
+                    val message = ois.readObject() as MeshMessage
+                    onMessageReceived(message)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error deserializing incoming data: ${e.message}")
+            }
         }
-    }
-
-    private val advertiseCallback = object : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) { Log.d(TAG, "Advertising started") }
     }
 
     fun sendMessage(message: MeshMessage) {
-        val bos = ByteArrayOutputStream()
-        ObjectOutputStream(bos).use { it.writeObject(message) }
-        val data = bos.toByteArray()
-
-        Log.d(TAG, "Sending message to ${connectedGattServers.size} servers and ${subscribedClients.size} subscribers")
-
-        // 1. Send to all servers (we are client)
-        connectedGattServers.values.forEach { gatt ->
-            val service = gatt.getService(SERVICE_UUID)
-            val characteristic = service?.getCharacteristic(CHARACTERISTIC_UUID)
-            if (characteristic != null) {
-                characteristic.value = data
-                characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                gatt.writeCharacteristic(characteristic)
-            }
-        }
-
-        // 2. Notify all subscribed clients (we are server)
-        subscribedClients.forEach { address ->
-            val device = connectedGattClients[address]
-            if (device != null) {
-                meshCharacteristic?.let { char ->
-                    char.value = data
-                    gattServer?.notifyCharacteristicChanged(device, char, false)
+        ioScope.launch {
+            try {
+                val bos = ByteArrayOutputStream()
+                ObjectOutputStream(bos).use { it.writeObject(message) }
+                val data = bos.toByteArray()
+                
+                if (data.size > MAX_MTU) {
+                    Log.w(TAG, "Message size (${data.size}) exceeds MTU ($MAX_MTU). Propagation might fail.")
                 }
+
+                // Send to all servers we are connected to as client
+                connectedGattServers.values.forEach { gatt ->
+                    val service = gatt.getService(SERVICE_UUID)
+                    val characteristic = service?.getCharacteristic(CHARACTERISTIC_UUID)
+                    if (characteristic != null) {
+                        // Use the most reliable write type available
+                        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            gatt.writeCharacteristic(characteristic, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            characteristic.value = data
+                            gatt.writeCharacteristic(characteristic)
+                        }
+                    }
+                }
+
+                // Notify all clients connected to our server
+                val clientsToNotify = subscribedClients.toList()
+                clientsToNotify.forEach { address ->
+                    connectedGattClients[address]?.let { device ->
+                        meshCharacteristic?.let { char ->
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                gattServer?.notifyCharacteristicChanged(device, char, false, data)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                char.value = data
+                                gattServer?.notifyCharacteristicChanged(device, char, false)
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to broadcast message: ${e.message}")
             }
         }
     }

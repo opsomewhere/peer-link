@@ -21,6 +21,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     val isServiceBound = _isServiceBound.asStateFlow()
 
     private val _allMessages = MutableStateFlow<List<MeshMessage>>(emptyList())
+    val allMessages = _allMessages.asStateFlow()
     
     private val _selectedPeerId = MutableStateFlow<String?>(null)
     val selectedPeerId = _selectedPeerId.asStateFlow()
@@ -53,6 +54,20 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     private val _isMeshEnabled = MutableStateFlow(true)
     val isMeshEnabled = _isMeshEnabled.asStateFlow()
 
+    val chatPartners = combine(_allMessages, _peers, _userProfile) { messages, peers, profile ->
+        val myId = profile?.id ?: ""
+        messages.filter { it.receiverId != null }
+            .map { if (it.senderId == myId) it.receiverId!! else it.senderId }
+            .distinct()
+            .mapNotNull { partnerId ->
+                val peer = peers.find { it.id == partnerId } ?: Peer(partnerId, "Unknown User")
+                val lastMsg = messages.filter { (it.senderId == myId && it.receiverId == partnerId) || (it.senderId == partnerId && it.receiverId == myId) }
+                    .maxByOrNull { it.timestamp }
+                if (lastMsg != null) peer to lastMsg else null
+            }
+            .sortedByDescending { it.second.timestamp }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as MeshService.MeshBinder
@@ -60,7 +75,6 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
             meshService = srv
             _isServiceBound.value = true
             
-            // Sync current toggle state to service
             srv.setMeshEnabled(_isMeshEnabled.value)
 
             viewModelScope.launch {
@@ -96,7 +110,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
                         val currentProfile = _userProfile.value
                         srv.broadcastHeartbeat(currentProfile?.name ?: Build.MODEL)
                     }
-                    delay(10000)
+                    delay(5000) // Reduced to 5 seconds for more responsive discovery
                 }
             }
         }
@@ -153,13 +167,8 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearAllMessages() {
-        val peerId = _selectedPeerId.value
         viewModelScope.launch {
-            if (peerId == null) {
-                meshService?.repository?.clearAllMessages()
-            } else {
-                meshService?.repository?.clearAllMessages()
-            }
+            meshService?.repository?.clearAllMessages()
         }
     }
 
@@ -167,7 +176,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isRefreshing.value = true
             if (_isMeshEnabled.value) {
-                // Trigger re-scan if mesh is on
+                meshService?.broadcastHeartbeat(_userProfile.value?.name ?: Build.MODEL)
                 delay(1500)
             }
             _isRefreshing.value = false
